@@ -1,0 +1,7 @@
+build/
+res/drawable/ic_launcher.png
+*.apk
+*.idsig
+*.keystore
+*.jks
+local.properties
