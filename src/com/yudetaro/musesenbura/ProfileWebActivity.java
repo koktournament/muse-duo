@@ -1,14 +1,18 @@
 package com.yudetaro.musesenbura;
 
 import android.app.Activity;
+import android.app.DownloadManager;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -18,6 +22,7 @@ import android.webkit.WebViewClient;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 public abstract class ProfileWebActivity extends Activity {
     protected abstract String dataDirSuffix();
@@ -127,6 +132,15 @@ public abstract class ProfileWebActivity extends Activity {
         return t;
     }
 
+    private boolean isInternalHost(String host) {
+        if (host == null) return false;
+        return host.equals("muse.ai") || host.endsWith(".muse.ai")
+            || host.equals("accounts.google.com")
+            || host.equals("appleid.apple.com")
+            || host.equals("facebook.com") || host.endsWith(".facebook.com")
+            || host.equals("meta.com") || host.endsWith(".meta.com");
+    }
+
     private void switchProfile() {
         Intent i = new Intent(this, otherActivityClass());
         i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -176,7 +190,20 @@ public abstract class ProfileWebActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 Uri uri = req.getUrl();
                 String scheme = uri.getScheme();
-                if ("https".equals(scheme) || "http".equals(scheme)) return false;
+                if ("https".equals(scheme) || "http".equals(scheme)) {
+                    // Duo v1.2: external sites open in the default browser so
+                    // Muse stays put in the app. Sign-in related hosts and
+                    // subframe loads stay inside the WebView.
+                    if (req.isForMainFrame() && !isInternalHost(uri.getHost())) {
+                        try {
+                            startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                        } catch (Exception ignored) {
+                            return false;
+                        }
+                        return true;
+                    }
+                    return false;
+                }
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, uri));
                 } catch (Exception ignored) {}
@@ -224,8 +251,25 @@ public abstract class ProfileWebActivity extends Activity {
             }
         });
         webView.setDownloadListener((url, ua, cd, mime, len) -> {
-            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); }
-            catch (Exception ignored) {}
+            // Duo v1.2: download inside the app via DownloadManager, with the
+            // WebView's cookies so signed-in file downloads work.
+            try {
+                String name = URLUtil.guessFileName(url, cd, mime);
+                DownloadManager.Request r = new DownloadManager.Request(Uri.parse(url));
+                String cookie = CookieManager.getInstance().getCookie(url);
+                if (cookie != null) r.addRequestHeader("Cookie", cookie);
+                if (ua != null) r.addRequestHeader("User-Agent", ua);
+                r.setMimeType(mime);
+                r.setTitle(name);
+                r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
+                DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+                dm.enqueue(r);
+                Toast.makeText(this, "ダウンロード開始: " + name, Toast.LENGTH_SHORT).show();
+            } catch (Exception e) {
+                try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); }
+                catch (Exception ignored) {}
+            }
         });
     }
 
