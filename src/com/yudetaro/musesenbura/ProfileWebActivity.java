@@ -3,6 +3,7 @@ package com.yudetaro.musesenbura;
 import android.app.Activity;
 import android.app.DownloadManager;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.Intent;
 import android.graphics.Color;
 import android.net.Uri;
@@ -109,7 +110,11 @@ public abstract class ProfileWebActivity extends Activity {
         setContentView(root);
         setupWebView();
         if (savedInstanceState == null) {
-            webView.loadUrl(HOME_URL);
+            // Duo v1.3: reopen the page this tab was last on, so switching
+            // tabs (or restarting the app) returns to the same conversation
+            // instead of the home screen.
+            String last = getPreferences().getString("last_url", null);
+            webView.loadUrl(last != null && last.startsWith("https://muse.ai") ? last : HOME_URL);
         } else {
             webView.restoreState(savedInstanceState);
         }
@@ -141,12 +146,27 @@ public abstract class ProfileWebActivity extends Activity {
             || host.equals("meta.com") || host.endsWith(".meta.com");
     }
 
+    private SharedPreferences getPreferences() {
+        // One prefs file per profile; each activity lives in its own
+        // process and only ever touches its own file.
+        return getSharedPreferences("duo_" + dataDirSuffix(), Context.MODE_PRIVATE);
+    }
+
+    private void saveLastUrl() {
+        try {
+            String u = webView != null ? webView.getUrl() : null;
+            if (u != null) getPreferences().edit().putString("last_url", u).apply();
+        } catch (Exception ignored) {}
+    }
+
     private void switchProfile() {
+        saveLastUrl();
         Intent i = new Intent(this, otherActivityClass());
-        i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        // Duo v1.3: bring the other tab forward without finishing this one,
+        // so its WebView (page, scroll, history) stays alive as it was.
+        i.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
         startActivity(i);
         overridePendingTransition(0, 0);
-        finish();
     }
 
     private void setupWebView() {
@@ -175,6 +195,7 @@ public abstract class ProfileWebActivity extends Activity {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
+                saveLastUrl();
                 // Duo v1.1: on muse.ai, make Enter insert a newline instead of
                 // sending (mobile keyboards have no Shift+Enter). Sending is
                 // done with the on-screen send button. IME composition Enter
@@ -306,6 +327,7 @@ public abstract class ProfileWebActivity extends Activity {
 
     @Override
     protected void onPause() {
+        saveLastUrl();
         super.onPause();
         CookieManager.getInstance().flush();
         if (webView != null) webView.onPause();
