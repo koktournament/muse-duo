@@ -34,6 +34,35 @@ public abstract class ProfileWebActivity extends Activity {
     private static final String CHROME_UA =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6478.122 Mobile Safari/537.36";
 
+    // Capture-phase keydown hook: plain Enter in a textarea / rich-text
+    // editor becomes a newline before the page's own handler can treat it
+    // as "send". Uses the native value setter + input event so React
+    // controlled textareas stay in sync.
+    private static final String ENTER_NEWLINE_JS =
+        "(function(){"
+        + "if(window.__duoEnterNewline)return;"
+        + "if(!/(^|\\.)muse\\.ai$/.test(location.hostname))return;"
+        + "window.__duoEnterNewline=true;"
+        + "document.addEventListener('keydown',function(e){"
+        + "if(e.key!=='Enter'&&e.keyCode!==13)return;"
+        + "if(e.shiftKey||e.ctrlKey||e.metaKey||e.altKey)return;"
+        + "if(e.isComposing||e.keyCode===229)return;"
+        + "var el=e.target;if(!el)return;"
+        + "if(el.tagName==='TEXTAREA'){"
+        + "e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();"
+        + "var s=el.selectionStart,t=el.selectionEnd,v=el.value;"
+        + "var nv=v.substring(0,s)+'\\n'+v.substring(t);"
+        + "var d=Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype,'value');"
+        + "if(d&&d.set){d.set.call(el,nv);}else{el.value=nv;}"
+        + "el.dispatchEvent(new Event('input',{bubbles:true}));"
+        + "try{el.setSelectionRange(s+1,s+1);}catch(err){}"
+        + "}else if(el.isContentEditable){"
+        + "e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();"
+        + "document.execCommand('insertText',false,'\\n');"
+        + "}"
+        + "},true);"
+        + "})();";
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         // Must be called before any WebView is created in this process.
@@ -130,6 +159,19 @@ public abstract class ProfileWebActivity extends Activity {
         cm.setAcceptThirdPartyCookies(webView, true);
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                // Duo v1.1: on muse.ai, make Enter insert a newline instead of
+                // sending (mobile keyboards have no Shift+Enter). Sending is
+                // done with the on-screen send button. IME composition Enter
+                // is left untouched.
+                try {
+                    String host = Uri.parse(url).getHost();
+                    if (host != null && (host.equals("muse.ai") || host.endsWith(".muse.ai"))) {
+                        view.evaluateJavascript(ENTER_NEWLINE_JS, null);
+                    }
+                } catch (Exception ignored) {}
+            }
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 Uri uri = req.getUrl();
