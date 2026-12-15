@@ -2,17 +2,24 @@ package com.yudetaro.musesenbura;
 
 import android.app.Activity;
 import android.app.DownloadManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.Intent;
 import android.graphics.Color;
 import android.net.Uri;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -33,6 +40,38 @@ public abstract class ProfileWebActivity extends Activity {
     private WebView webView;
     private ProgressBar progressBar;
     private ValueCallback<Uri[]> fileCallback;
+    private volatile boolean resumed = false;
+    private volatile boolean approvalWaiting = false;
+    private static final String APPROVAL_CHANNEL = "duo_approval";
+
+    // Duo v1.4: watch the open conversation for an approval card (an
+    // approve/deny button pair). The agent is blocked while a card is up
+    // and cannot tell anyone, so the app reports it to native code, which
+    // posts a notification when this tab is not the one on screen.
+    private static final String APPROVAL_WATCH_JS =
+        "(function(){"
+        + "if(window.__duoApprovalWatch)return;"
+        + "if(!/(^|\\.)muse\\.ai$/.test(location.hostname))return;"
+        + "window.__duoApprovalWatch=true;"
+        + "var waiting=false;"
+        + "var okRe=/^(承認|許可|Approve|Allow)/;"
+        + "var noRe=/^(却下|拒否|Deny|Decline|Reject)/;"
+        + "function vis(el){return el.getClientRects().length>0;}"
+        + "function check(){"
+        + "var ok=false,no=false;"
+        + "var btns=document.querySelectorAll('button,[role=button]');"
+        + "for(var i=0;i<btns.length;i++){var b=btns[i];if(!vis(b))continue;"
+        + "var t=(b.innerText||b.textContent||'').trim();"
+        + "if(okRe.test(t))ok=true;"
+        + "if(noRe.test(t))no=true;"
+        + "}"
+        + "var now=ok&&no;"
+        + "if(now&&!waiting){waiting=true;try{DuoBridge.onApprovalWaiting();}catch(e){}}"
+        + "if(!now&&waiting){waiting=false;try{DuoBridge.onApprovalCleared();}catch(e){}}"
+        + "}"
+        + "new MutationObserver(function(){check();}).observe(document.body,{childList:true,subtree:true});"
+        + "setInterval(check,5000);check();"
+        + "})();";
     private static final int FILE_CHOOSER_REQ = 1001;
     private static final String HOME_URL = "https://muse.ai/";
     // Chrome mobile UA without the WebView markers ("; wv", "Version/4.0")
@@ -108,6 +147,10 @@ public abstract class ProfileWebActivity extends Activity {
         root.addView(webView);
 
         setContentView(root);
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1002);
+        }
         setupWebView();
         if (savedInstanceState == null) {
             // Duo v1.3: reopen the page this tab was last on, so switching
@@ -169,6 +212,62 @@ public abstract class ProfileWebActivity extends Activity {
         overridePendingTransition(0, 0);
     }
 
+    private int approvalNotificationId() { return isHon() ? 4101 : 4102; }
+
+    private void postApprovalNotification() {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (Build.VERSION.SDK_INT >= 26) {
+                nm.createNotificationChannel(new NotificationChannel(
+                    APPROVAL_CHANNEL, "Approval waiting", NotificationManager.IMPORTANCE_HIGH));
+            }
+            Intent i = new Intent(this, getClass());
+            i.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            PendingIntent pi = PendingIntent.getActivity(this, approvalNotificationId(), i,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            String tab = isHon() ? "Main" : "Sub";
+            Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(this, APPROVAL_CHANNEL)
+                : new Notification.Builder(this);
+            Notification n = b
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setContentTitle("Approval waiting in the " + tab + " tab")
+                .setContentText("Muse is waiting for your approval.")
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build();
+            nm.notify(approvalNotificationId(), n);
+        } catch (Exception ignored) {}
+    }
+
+    private void clearApprovalNotification() {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            nm.cancel(approvalNotificationId());
+        } catch (Exception ignored) {}
+    }
+
+    private class DuoBridge {
+        @JavascriptInterface
+        public void onApprovalWaiting() {
+            // Only trust calls from muse.ai pages.
+            runOnUiThread(() -> {
+                try {
+                    String u = webView != null ? webView.getUrl() : null;
+                    String host = u != null ? Uri.parse(u).getHost() : null;
+                    if (host == null || !(host.equals("muse.ai") || host.endsWith(".muse.ai"))) return;
+                } catch (Exception e) { return; }
+                approvalWaiting = true;
+                if (!resumed) postApprovalNotification();
+            });
+        }
+        @JavascriptInterface
+        public void onApprovalCleared() {
+            approvalWaiting = false;
+            clearApprovalNotification();
+        }
+    }
+
     private void setupWebView() {
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
@@ -188,6 +287,7 @@ public abstract class ProfileWebActivity extends Activity {
         s.setJavaScriptCanOpenWindowsAutomatically(true);
         s.setSupportMultipleWindows(true);
 
+        webView.addJavascriptInterface(new DuoBridge(), "DuoBridge");
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(webView, true);
@@ -204,6 +304,7 @@ public abstract class ProfileWebActivity extends Activity {
                     String host = Uri.parse(url).getHost();
                     if (host != null && (host.equals("muse.ai") || host.endsWith(".muse.ai"))) {
                         view.evaluateJavascript(ENTER_NEWLINE_JS, null);
+                        view.evaluateJavascript(APPROVAL_WATCH_JS, null);
                     }
                 } catch (Exception ignored) {}
             }
@@ -327,15 +428,19 @@ public abstract class ProfileWebActivity extends Activity {
 
     @Override
     protected void onPause() {
+        resumed = false;
         saveLastUrl();
         super.onPause();
         CookieManager.getInstance().flush();
-        if (webView != null) webView.onPause();
+        // Duo v1.4: deliberately do not pause the WebView. Its JS must stay
+        // alive in the background tab so the approval watcher can fire.
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
+        clearApprovalNotification();
         if (webView != null) webView.onResume();
     }
 
